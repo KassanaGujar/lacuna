@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LACUNA // anime archive</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=Hanken+Grotesk:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+  <!-- ===== INPUT / BOOT SCREEN ===== -->
+  <section id="screen-input">
+    <div class="app-header">
+      <h1>LAC<span>U</span>NA</h1>
+      <p class="subtitle">every anime you haven't watched — found</p>
+    </div>
+
+    <div class="input-card">
+      <div id="panel-xml" class="input-panel">
+        <label class="dropzone" for="input-xml" id="dropzone-label">
+          <span class="dropzone-icon">&#9776;</span>
+          <span class="dropzone-text">Drop MAL anime list export</span>
+          <span class="dropzone-hint">accepts .xml or .xml.gz — click to browse</span>
+          <input type="file" id="input-xml" accept=".xml,.gz" />
+        </label>
+        <p class="export-hint">MAL → Profile → Export Data → Export Anime List</p>
+        <button id="btn-enter-nolist" class="btn-enter-nolist" type="button" disabled>Enter without list &#8594;</button>
+      </div>
+
+      <div id="status-message"></div>
+      <div id="progress-bar-wrap">
+        <div id="progress-bar-fill"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ===== OVERVIEW SCREEN ===== -->
+  <section id="screen-overview" class="hidden">
+    <div class="overview-header">
+      <button id="btn-back-overview" class="btn-back">&#8592; Back</button>
+      <div id="user-info"></div>
+      <div class="title-toggle" role="group" aria-label="Title language">
+        <button class="tt-btn" data-tt="japanese">JP</button>
+        <button class="tt-btn" data-tt="english">EN</button>
+      </div>
+      <button class="btn-watchlist-open">&#9733; Watchlist (<span class="watchlist-count">0</span>)</button>
+    </div>
+
+    <div class="ov-tabs">
+      <button id="btn-tab-years" class="ov-tab ov-tab-active">By Year</button>
+      <button id="btn-tab-master" class="ov-tab">Master List</button>
+      <button id="btn-tab-mylist" class="ov-tab">My List</button>
+      <button id="btn-tab-gaps" class="ov-tab">Missing Sequels</button>
+      <button id="btn-tab-map" class="ov-tab">Franchise Map</button>
+    </div>
+
+    <!-- By Year panel -->
+    <div id="panel-years">
+      <h2 class="section-title">Anime by Year</h2>
+      <p class="section-hint">Click any year to see which anime you have missed</p>
+      <div id="year-grid"></div>
+    </div>
+
+    <!-- Master List panel -->
+    <div id="panel-master" class="hidden">
+      <div class="master-header-row">
+        <div id="master-stats" class="master-stats"></div>
+      </div>
+      <div id="filter-panel-master" class="filter-panel hidden"></div>
+      <div id="master-loading" class="hidden">
+        <div class="spinner loading-pulse"></div>
+        <span>Loading&#8230;</span>
+      </div>
+      <div id="master-container" class="view-list"></div>
+      <div id="master-load-more" class="hidden">
+        <button id="btn-load-more" class="btn-load-more">Load More</button>
+      </div>
+    </div>
+
+    <!-- My List panel -->
+    <div id="panel-mylist" class="hidden">
+      <div class="master-header-row">
+        <div id="mylist-stats" class="master-stats"></div>
+      </div>
+      <div id="filter-panel-mylist" class="filter-panel hidden"></div>
+      <div id="mylist-empty" class="hidden no-results"></div>
+      <div id="mylist-container" class="view-list"></div>
+    </div>
+
+    <!-- Missing Sequels panel -->
+    <div id="panel-gaps" class="hidden">
+      <div class="gaps-header">
+        <div>
+          <h2 class="section-title">Sequels You've Missed</h2>
+          <p class="section-hint">Sequels, movies, OVAs, specials &amp; spin-offs of shows you've seen — that aren't on your list yet.</p>
+        </div>
+        <button id="btn-scan-gaps" class="btn-scan-gaps" type="button">Scan my list</button>
+      </div>
+      <div id="gaps-progress-wrap" class="gaps-progress-wrap hidden">
+        <div id="gaps-progress-fill" class="gaps-progress-fill"></div>
+      </div>
+      <div id="gaps-status" class="gaps-status"></div>
+      <div id="filter-panel-gaps" class="filter-panel hidden"></div>
+      <div id="gaps-container" class="view-list"></div>
+    </div>
+
+    <!-- Map panel -->
+    <div id="panel-map" class="hidden">
+      <div class="map-toolbar">
+        <div class="map-search-wrap">
+          <input type="text" id="map-search-input" class="map-search-input"
+                 placeholder="Search any anime to map its franchise&#8230;" autocomplete="off"/>
+          <div id="map-autocomplete" class="map-autocomplete hidden"></div>
+        </div>
+        <span class="map-or">or</span>
+        <select id="map-mylist-select" class="map-mylist-select">
+          <option value="">Pick from your list&#8230;</option>
+        </select>
+        <div class="map-zoom-controls">
+          <button id="btn-map-zoom-out" class="map-zoom-btn" title="Zoom out">&#8722;</button>
+          <button id="btn-map-zoom-in" class="map-zoom-btn" title="Zoom in">&#43;</button>
+          <button id="btn-map-fit" class="btn-map-fit" title="Fit to screen">Fit</button>
+        </div>
+      </div>
+      <div class="map-legend">
+        <span class="legend-dot legend-root"></span><span>Selected</span>
+        <span class="legend-dot legend-watched"></span><span>Watched</span>
+        <span class="legend-dot legend-unwatched"></span><span>Unwatched</span>
+        <span class="legend-dot legend-unknown"></span><span>Unknown</span>
+      </div>
+      <div id="map-loading" class="hidden map-loading">
+        <div class="spinner loading-pulse"></div>
+        <span id="map-loading-text">Building franchise map&#8230;</span>
+      </div>
+      <div id="map-empty-state" class="map-empty-state">
+        <div class="map-empty-icon">&#9678;</div>
+        <p>Search for an anime or pick one from your list to explore its franchise map.</p>
+        <p class="map-empty-hint">Sequels, prequels, movies, OVAs, and spin-offs appear as a connected visual graph.</p>
+      </div>
+      <div id="map-container" class="map-container hidden">
+        <div id="map-svg-wrap" class="map-svg-wrap">
+          <svg id="map-svg" xmlns="http://www.w3.org/2000/svg">
+            <g id="map-graph-group"></g>
+          </svg>
+        </div>
+        <div id="map-side-panel" class="map-side-panel hidden">
+          <div id="map-node-detail"></div>
+        </div>
+      </div>
+    </div>
+
+  </section>
+
+  <!-- ===== YEAR DETAIL SCREEN ===== -->
+  <section id="screen-year" class="hidden">
+    <div class="year-header">
+      <button id="btn-back-year" class="btn-back">&#8592; Back</button>
+      <h2 id="year-title"></h2>
+      <div class="hdr-spacer"></div>
+      <div class="title-toggle" role="group" aria-label="Title language">
+        <button class="tt-btn" data-tt="japanese">JP</button>
+        <button class="tt-btn" data-tt="english">EN</button>
+      </div>
+      <button class="btn-watchlist-open">&#9733; <span class="watchlist-count">0</span></button>
+    </div>
+
+    <div id="year-stats"></div>
+
+    <div class="year-controls">
+      <div class="controls-top-row">
+        <div class="view-toggle">
+          <button id="btn-grid" class="view-btn active-view">Grid</button>
+          <button id="btn-list" class="view-btn">List</button>
+        </div>
+      </div>
+      <div id="filter-panel-year" class="filter-panel hidden"></div>
+    </div>
+
+    <div id="year-loading" class="hidden">
+      <div class="spinner loading-pulse"></div>
+      <span id="year-loading-text">Loading...</span>
+    </div>
+
+    <div id="anime-container" class="view-grid"></div>
+  </section>
+
+  <!-- Hover Card -->
+  <div id="hover-card" class="hover-card hidden"></div>
+
+  <!-- Watchlist Modal -->
+  <div id="modal-watchlist" class="modal hidden">
+    <div id="modal-backdrop" class="modal-backdrop"></div>
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3>&#9733; My Watchlist</h3>
+        <button id="btn-close-watchlist" class="btn-modal-close">&#10005;</button>
+      </div>
+      <div id="watchlist-items" class="modal-body"></div>
+    </div>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>

@@ -1,0 +1,20 @@
+# OS / editor cruft
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Node
+node_modules/
+
+# Build / scratch artifacts
+**/vault-progress.json
+**/__*.html
+*.log
+
+# Downloaded skill archives (kept locally, not versioned)
+*.zip
+
+# Local-only Claude settings (project skills ARE tracked)
+.claude/settings.local.json
+
+# vault.json IS committed on purpose — Vercel serves it as a static asset.
