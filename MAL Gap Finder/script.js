@@ -117,20 +117,6 @@ const MAL_THEMES = [
 
 const MAL_DEMOGRAPHICS = ['Josei', 'Kids', 'Seinen', 'Shoujo', 'Shounen'];
 
-const RATING_SHORT = {
-  'G - All Ages':                   'G',
-  'PG - Children':                  'PG',
-  'PG-13 - Teens 13 or older':      'PG-13',
-  'R - 17+ (violence & profanity)': 'R',
-  'R+ - Mild Nudity':               'R+',
-  'Rx - Hentai':                    'Rx',
-};
-
-function normalizeRating(r) {
-  if (!r) return '';
-  return RATING_SHORT[r] || r.split(' ')[0];
-}
-
 // Earliest year the archive covers (matches the year grid floor). The year
 // toggle-pills span this up to the current year so every year is selectable.
 const YEAR_FLOOR = 1963;
@@ -191,11 +177,6 @@ function escapeHtml(str) {
     .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-function normalizeType(type) {
-  if (!type) return 'Unknown';
-  if (type === 'TV Special') return 'Special';
-  return type;
-}
 
 function scoreClass(score) {
   if (!score || score <= 0) return 'score-none';
@@ -703,8 +684,9 @@ async function ensureSynopsis(anime) {
   if (anime.synopsis || _synopsisFetching.has(anime.mal_id)) return;
   _synopsisFetching.add(anime.mal_id);
   try {
-    const data = await jikanGet(`/anime/${anime.mal_id}`);
-    if (data?.data?.synopsis) anime.synopsis = data.data.synopsis.slice(0, 500);
+    const data = await anilistGraphQL(MEDIA_ONE_QUERY, { idMal: anime.mal_id });
+    const desc = stripHtmlText(data?.Media?.description);
+    if (desc) anime.synopsis = desc.slice(0, 500);
   } catch {}
 }
 
@@ -763,18 +745,130 @@ function hideHoverCard() {
 }
 
 // ============================================================
-// API
+// API — AniList GraphQL (https://graphql.anilist.co)
+// Reliable, MAL-id-keyed (idMal), ~30 req/min. Replaces Jikan.
 // ============================================================
-async function jikanGet(endpoint, retries = 3) {
-  await sleep(350);
-  const url = `https://api.jikan.moe/v4${endpoint}`;
-  for (let attempt = 0; attempt < retries; attempt++) {
-    const res = await fetch(url);
-    if (res.status === 429) { await sleep(2000 + attempt * 1000); continue; }
-    if (!res.ok) throw new Error(`API ${res.status}: ${endpoint}`);
-    return res.json();
+const ANILIST_URL   = 'https://graphql.anilist.co';
+const ANILIST_DELAY = 800;   // spacing; boot/on-demand stay under the 30/min window, 429s back off
+
+const MEDIA_FIELDS = `
+  idMal
+  title { romaji english }
+  coverImage { large }
+  format episodes averageScore popularity
+  season seasonYear startDate { year }
+  status isAdult
+  genres
+  tags { name rank isMediaSpoiler isGeneralSpoiler }
+  description(asHtml: false)
+`;
+
+const YEAR_QUERY = `query ($year: Int, $page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    media(type: ANIME, seasonYear: $year, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} }
   }
-  throw new Error(`Failed after ${retries} retries: ${endpoint}`);
+}`;
+const AIRING_QUERY = `query ($page: Int) {
+  Page(page: $page, perPage: 50) {
+    pageInfo { hasNextPage }
+    media(type: ANIME, status: RELEASING, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} }
+  }
+}`;
+const MEDIA_ONE_QUERY = `query ($idMal: Int) { Media(idMal: $idMal, type: ANIME) { ${MEDIA_FIELDS} } }`;
+const RELATIONS_QUERY = `query ($idMal: Int) {
+  Media(idMal: $idMal, type: ANIME) {
+    relations { edges { relationType node { idMal type title { romaji english } } } }
+  }
+}`;
+
+let _anilistNext = 0;   // simple client-side spacer so bursts don't trip the limit
+async function anilistGraphQL(query, variables, retries = 4) {
+  const wait = Math.max(0, _anilistNext - Date.now());
+  if (wait) await sleep(wait);
+  _anilistNext = Date.now() + ANILIST_DELAY;
+
+  for (let attempt = 0; attempt < retries; attempt++) {
+    try {
+      const res = await fetch(ANILIST_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (res.status === 429) {
+        const retryAfter = (parseInt(res.headers.get('retry-after'), 10) || 30) * 1000;
+        await sleep(retryAfter);
+        continue;
+      }
+      if (res.status >= 500) { await sleep(1500 + attempt * 1500); continue; }
+      const json = await res.json();
+      if (json.errors) throw new Error(json.errors.map(e => e.message).join('; '));
+      return json.data;
+    } catch (err) {
+      if (attempt < retries - 1) { await sleep(1000 + attempt * 1000); continue; }
+      throw err;
+    }
+  }
+  throw new Error('AniList: failed after retries');
+}
+
+// ── AniList → internal shape (MAL-style, keyed by idMal) ──────
+const FORMAT_MAP = { TV: 'TV', TV_SHORT: 'TV', MOVIE: 'Movie', SPECIAL: 'Special', OVA: 'OVA', ONA: 'ONA', MUSIC: 'Music' };
+const AL_STATUS_MAP = { FINISHED: 'Finished Airing', RELEASING: 'Currently Airing', NOT_YET_RELEASED: 'Not yet aired', CANCELLED: 'Finished Airing', HIATUS: 'Currently Airing' };
+const AL_RELATION_MAP = {
+  SEQUEL: 'Sequel', PREQUEL: 'Prequel', SIDE_STORY: 'Side story', PARENT: 'Parent story',
+  ALTERNATIVE: 'Alternative version', SPIN_OFF: 'Spin-off', SUMMARY: 'Summary',
+  CHARACTER: 'Character', OTHER: 'Other', SOURCE: 'Source', ADAPTATION: 'Adaptation', CONTAINS: 'Contains',
+};
+
+function stripHtmlText(s) {
+  return (s || '')
+    .replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ').trim();
+}
+
+function mapMedia(m) {
+  const genres = [...(m.genres || [])];
+  for (const t of (m.tags || [])) {
+    if (t.rank >= 70 && !t.isMediaSpoiler && !t.isGeneralSpoiler) genres.push(t.name);
+  }
+  return {
+    mal_id:        m.idMal,
+    title:         m.title?.romaji || m.title?.english || 'Unknown Title',
+    title_english: m.title?.english || '',
+    image_url:     m.coverImage?.large || '',
+    type:          FORMAT_MAP[m.format] || 'Unknown',
+    episodes:      m.episodes || null,
+    score:         m.averageScore != null ? Math.round(m.averageScore) / 10 : null,
+    members:       m.popularity || null,
+    popularity:    null,
+    season:        (m.season || '').toLowerCase(),
+    genres,
+    status:        AL_STATUS_MAP[m.status] || '',
+    rating:        m.isAdult ? 'Rx' : '',
+    synopsis:      stripHtmlText(m.description).slice(0, 500),
+    year:          m.seasonYear || m.startDate?.year || null,
+  };
+}
+
+// Paginate an AniList Page(media) query, mapping + de-duping by mal_id.
+async function anilistPaged(query, baseVars, { maxPages = 12 } = {}) {
+  const seen = new Set(), items = [];
+  let page = 1, hasNext = true;
+  while (hasNext && page <= maxPages) {
+    const data = await anilistGraphQL(query, { ...baseVars, page });
+    for (const m of (data?.Page?.media || [])) {
+      if (!m.idMal || seen.has(m.idMal)) continue;
+      seen.add(m.idMal);
+      items.push(mapMedia(m));
+    }
+    hasNext = data?.Page?.pageInfo?.hasNextPage ?? false;
+    page++;
+  }
+  return items;
 }
 
 async function readFileAsText(file) {
@@ -822,50 +916,12 @@ async function fetchYearAnime(year) {
       return results;
     }
 
-    const seasons  = ['winter', 'spring', 'summer', 'fall'];
-    const seen     = new Set();
-    const rawItems = [];
-
-    for (let si = 0; si < seasons.length; si++) {
-      const season = seasons[si];
-      setYearLoadingText(`Loading ${year} — ${season} (${si + 1}/4)`);
-      try {
-        let page = 1, hasNext = true;
-        while (hasNext) {
-          const data = await jikanGet(`/seasons/${year}/${season}?page=${page}`);
-          if (!data.data) break;
-          for (const item of data.data) {
-            if (seen.has(item.mal_id)) continue;
-            seen.add(item.mal_id);
-            rawItems.push({
-              mal_id:        item.mal_id,
-              title:         item.title || 'Unknown Title',
-              title_english: item.title_english || '',
-              image_url:     item.images?.jpg?.image_url || '',
-              type:          normalizeType(item.type),
-              episodes:      item.episodes  || null,
-              score:         item.score     || null,
-              members:       item.members    || null,
-              popularity:    item.popularity || null,
-              season,
-              genres: [
-                ...(item.genres          || []).map(g => g.name),
-                ...(item.themes          || []).map(g => g.name),
-                ...(item.demographics    || []).map(g => g.name),
-                ...(item.explicit_genres || []).map(g => g.name),
-              ],
-              status:   item.status || '',
-              rating:   normalizeRating(item.rating),
-              synopsis: (item.synopsis || '').slice(0, 500),
-              year,
-            });
-          }
-          hasNext = data.pagination?.has_next_page ?? false;
-          page++;
-        }
-      } catch (err) {
-        console.warn(`Skipping ${season} ${year}:`, err.message);
-      }
+    setYearLoadingText(`Loading ${year}…`);
+    let rawItems = [];
+    try {
+      rawItems = await anilistPaged(YEAR_QUERY, { year }, { maxPages: 20 });
+    } catch (err) {
+      console.warn(`Fetching ${year} failed:`, err.message);
     }
 
     await idbSet(year, { d: rawItems, t: Date.now() });
@@ -970,42 +1026,16 @@ async function syncActiveWindow() {
 // ============================================================
 const AIRING_KEY       = 'airing_index';         // IDB key (shares the year_cache store)
 const AIRING_TTL       = 6 * 60 * 60 * 1000;     // re-sweep at most every 6 hours
-const AIRING_MAX_PAGES = 30;                      // safety cap (25/page → up to 750 titles)
+const AIRING_MAX_PAGES = 20;                      // safety cap (50/page)
 
 // Layer 3 — transition reconciliation
 const FROZEN_KEY          = 'frozen_recent';     // { d: { [mal_id]: rawItem }, t } — finished-show finals
 const RECON_QUEUE_KEY     = 'recon_queue';       // { d: [mal_id, …], t } — finished ids awaiting a detail fetch
 const RECON_MAX_PER_RUN   = 15;                  // cap detail fetches/run so a seasonal rollover can't blow the budget
 
-// Normalize a raw Jikan `/anime` object into our internal shape.
-function mapJikanAnime(item) {
-  return {
-    mal_id:        item.mal_id,
-    title:         item.title || 'Unknown Title',
-    title_english: item.title_english || '',
-    image_url:     item.images?.jpg?.image_url || '',
-    type:          normalizeType(item.type),
-    episodes:      item.episodes  || null,
-    score:         item.score     || null,
-    members:       item.members    || null,
-    popularity:    item.popularity || null,
-    season:        item.season || '',
-    genres: [
-      ...(item.genres          || []).map(g => g.name),
-      ...(item.themes          || []).map(g => g.name),
-      ...(item.demographics    || []).map(g => g.name),
-      ...(item.explicit_genres || []).map(g => g.name),
-    ],
-    status:   item.status || '',
-    rating:   normalizeRating(item.rating),
-    synopsis: (item.synopsis || '').slice(0, 500),
-    year:     item.year || (item.aired?.from ? new Date(item.aired.from).getFullYear() : null),
-  };
-}
-
 // Fetch the airing index — served from the IDB cache while fresh (< 6h),
-// otherwise swept fresh page-by-page (jikanGet already spaces requests 350ms
-// apart and backs off on 429). Falls back to any cached copy on network failure.
+// otherwise swept fresh from AniList (RELEASING). Falls back to any cached copy
+// on network failure so the UI never regresses to empty.
 // Returns { list, ids, prevIds, fresh }. `fresh` is true only when a network sweep
 // actually ran (vs. served from cache); `prevIds` is the id set from the previous
 // sweep — together they drive Layer 3 reconciliation.
@@ -1026,21 +1056,20 @@ async function fetchAiringIndex(ctrl) {
     if (ctrl?.aborted) return { list: items, ids: [...seen], prevIds, fresh: false };
     let data;
     try {
-      data = await jikanGet(`/anime?status=airing&order_by=members&sort=desc&page=${page}`);
+      data = await anilistGraphQL(AIRING_QUERY, { page });
     } catch (err) {
-      // Jikan down / rate-limited mid-sweep → keep whatever we have; if nothing,
-      // fall back to the (stale) cached copy so the UI never regresses to empty.
+      // API hiccup mid-sweep → keep whatever we have; if nothing, fall back to the
+      // (stale) cached copy so the UI never regresses to empty.
       console.warn('Airing sweep failed on page', page, '—', err.message);
       if (items.length === 0 && cached?.d) return { list: cached.d, ids: prevIds, prevIds, fresh: false };
       break;
     }
-    if (!data?.data) break;
-    for (const it of data.data) {
-      if (seen.has(it.mal_id)) continue;
-      seen.add(it.mal_id);
-      items.push(mapJikanAnime(it));
+    for (const m of (data?.Page?.media || [])) {
+      if (!m.idMal || seen.has(m.idMal)) continue;
+      seen.add(m.idMal);
+      items.push(mapMedia(m));
     }
-    hasNext = data.pagination?.has_next_page ?? false;
+    hasNext = data?.Page?.pageInfo?.hasNextPage ?? false;
     page++;
   }
 
@@ -1126,9 +1155,8 @@ async function maybeRefreshAiring() {
 // detail fetches are capped per run and the remainder carried to the next run.
 // ============================================================
 async function fetchAnimeFinal(id) {
-  const data = await jikanGet(`/anime/${id}`);
-  const item = data?.data;
-  return item ? mapJikanAnime(item) : null;
+  const data = await anilistGraphQL(MEDIA_ONE_QUERY, { idMal: id });
+  return data?.Media ? mapMedia(data.Media) : null;
 }
 
 async function loadFrozenRecent() {
@@ -1723,11 +1751,16 @@ async function mapFetchRelations(malId) {
   }
 
   try {
-    const data = await jikanGet(`/anime/${malId}/relations`);
+    const data = await anilistGraphQL(RELATIONS_QUERY, { idMal: malId });
     const rels = [];
-    for (const group of (data?.data || [])) {
-      for (const entry of (group.entry || [])) {
-        if (entry.type === 'anime') rels.push({ relation: group.relation, id: entry.mal_id, name: entry.name });
+    for (const edge of (data?.Media?.relations?.edges || [])) {
+      const node = edge.node;
+      if (node?.type === 'ANIME' && node.idMal) {
+        rels.push({
+          relation: AL_RELATION_MAP[edge.relationType] || 'Related',
+          id:       node.idMal,
+          name:     node.title?.romaji || node.title?.english || 'Unknown',
+        });
       }
     }
     MAP_STATE.relations.set(malId, rels);
@@ -1745,31 +1778,11 @@ async function mapFetchMetadata(malId) {
   if (cached) { MAP_STATE.nodes.set(malId, cached); return cached; }
 
   try {
-    const data = await jikanGet(`/anime/${malId}`);
-    const item = data?.data;
-    if (!item) return null;
-    const a = {
-      mal_id:        item.mal_id,
-      title:         item.title || 'Unknown',
-      title_english: item.title_english || '',
-      image_url:     item.images?.jpg?.image_url || '',
-      type:          normalizeType(item.type),
-      episodes:      item.episodes || null,
-      score:         item.score || null,
-      members:       item.members || null,
-      popularity:    item.popularity || null,
-      year:          item.year || (item.aired?.from ? new Date(item.aired.from).getFullYear() : null),
-      genres:        [
-        ...(item.genres       || []).map(g => g.name),
-        ...(item.themes       || []).map(g => g.name),
-        ...(item.demographics || []).map(g => g.name),
-      ],
-      status:        item.status || '',
-      rating:        normalizeRating(item.rating),
-      synopsis:      (item.synopsis || '').slice(0, 500),
-      watched:       STATE.watchedMap.has(item.mal_id),
-      watchedData:   STATE.watchedMap.has(item.mal_id) ? STATE.watchedMap.get(item.mal_id) : null,
-    };
+    const data = await anilistGraphQL(MEDIA_ONE_QUERY, { idMal: malId });
+    if (!data?.Media) return null;
+    const a = mapMedia(data.Media);
+    a.watched     = STATE.watchedMap.has(a.mal_id);
+    a.watchedData = a.watched ? STATE.watchedMap.get(a.mal_id) : null;
     MAP_STATE.nodes.set(malId, a);
     return a;
   } catch { return null; }

@@ -6,7 +6,7 @@ name: Refresh vault
 
 on:
   schedule:
-    - cron: '0 6 * * *'      # daily at 06:00 UTC
+    - cron: '0 */4 * * *'     # every 4 hours, around the clock — self-heals through Jikan 504 waves
   workflow_dispatch: {}       # allow manual runs from the Actions tab
 
 concurrency: refresh-vault    # never let two runs overlap

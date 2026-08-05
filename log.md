@@ -5,6 +5,24 @@ date, what changed, why, and which files were touched.
 
 ---
 
+## 2026-08-04 — Git repo + global vault-refresh Action (Layer 1 automation)
+
+- **`update-vault.js` enhanced** for the daily job: added `mapItem()`, `fetchAiring()`
+  (sweeps `/anime?status=airing`), and `mergeAiring()` (merges airing over ALL vault
+  years by mal_id — refreshes long-runners like One Piece in place, adds new shows).
+  Default targets = 2025 + current year, plus the airing sweep. Bumped `cutoff` to 2025.
+- **`.github/workflows/refresh-vault.yml`** — daily 06:00 UTC cron (+ manual dispatch),
+  `concurrency` guard, `contents: write`, 20-min timeout; runs `update-vault.js`,
+  commits `vault.json` only if changed → Vercel auto-deploys. Optional Deploy-Hook step
+  commented in.
+- **`.gitignore`** (zips, node_modules, vault-progress.json, `__*.html`, local settings;
+  vault.json intentionally tracked) + **`.gitattributes`** (LF for Linux runners).
+- **`git init -b main`** + initial commit `fc63788` (19 files). Author set to the user's
+  email. **Not pushed** — no remote/auth yet; needs the user to create the GitHub repo,
+  add the remote, and link Vercel (Root Directory = `MAL Gap Finder`).
+
+---
+
 ## 2026-08-04 — Layer 3: transition reconciliation (client)
 
 Client-side "freeze finished shows" layer (`script.js`), building on Layer 2.
@@ -49,6 +67,36 @@ per-ID airing refresh in `syncActiveWindow`.
   browser check that `/anime?status=airing` pagination looks sane.
 - Layers 1 (frozen vault) & 3 (reconciliation) + the GitHub Action for global vault
   updates are designed but not yet built.
+
+---
+
+## 2026-08-05 — Migrated data backbone Jikan → AniList (option B)
+
+**Root cause proven:** Jikan's origin/CDN returns fast **504s** for
+`/seasons/{year}/{season}` and `/anime?status=airing` (only cached `/seasons/now`
+survives) — from home IP, GitHub runner, and sandbox alike. Not our code, not rate
+limits, not the UA. AniList's GraphQL API (`graphql.anilist.co`) returns 200s reliably.
+
+**Migrated all three Jikan callers to AniList** (keyed by MAL id `idMal` for vault +
+watchlist compatibility; ~30 req/min → ~2s Node / 800ms client spacing; 429 honors
+`Retry-After`; timeouts + 5xx retry):
+- `update-vault.js` — AniList season + RELEASING sweep; **ran it live → backfilled
+  2025 (467) and 2026 (425); vault now 27,040 anime, `source: 'anilist'`.**
+- `script.js` (client) — replaced `jikanGet`/`mapJikanAnime` with `anilistGraphQL` /
+  `anilistPaged` / `mapMedia`; rewired `fetchYearAnime`, `fetchAiringIndex`,
+  `fetchAnimeFinal`, `ensureSynopsis`, franchise-map relations + metadata. Removed dead
+  `normalizeType`/`normalizeRating`/`RATING_SHORT`. Verified via headless drive
+  (Master List renders 25,019; no errors).
+- `build-vault.js` — AniList full-history crawl (resumable), `CUTOFF = 2025`.
+
+**Mapping notes:** AniList `format`→type, `status` RELEASING→'Currently Airing' etc.,
+`averageScore`/10→score, `popularity`→members, `isAdult`→rating 'Rx' (no G/PG/R
+granularity), `genres` + non-spoiler tags(rank≥70)→genres, `description`(HTML-stripped)
+→synopsis, relations via `relationType`. AniList has fewer junk entries than MAL, so
+per-year counts are lower (~450/yr vs Jikan's ~1200) but cover all real/popular shows.
+
+The every-4h GitHub Action (unchanged) now actually works, since AniList is reachable
+from cloud runners. **This ends the 504 problem class.**
 
 ---
 

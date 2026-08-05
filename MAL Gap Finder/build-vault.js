@@ -1,164 +1,155 @@
 #!/usr/bin/env node
-// build-vault.js — generates vault.json with all historical anime (1963 – prev year)
-// Usage:  node build-vault.js
-// Requires Node 18+ (native fetch).  Safe to re-run — resumes from vault-progress.json.
+// build-vault.js — generate vault.json from scratch via AniList's GraphQL API.
+// Crawls every year START..CUTOFF, keyed by MAL id (idMal). Resumable via
+// vault-progress.json. Usage:  node build-vault.js
+// Requires Node 18+ (native fetch).
 
 const fs   = require('fs');
 const path = require('path');
 
-const OUTPUT_FILE    = path.join(__dirname, 'vault.json');
-const PROGRESS_FILE  = path.join(__dirname, 'vault-progress.json');
+const OUTPUT_FILE   = path.join(__dirname, 'vault.json');
+const PROGRESS_FILE = path.join(__dirname, 'vault-progress.json');
 
-const SEASONS   = ['winter', 'spring', 'summer', 'fall'];
-const START     = 1963;
-const CUTOFF    = 2025; // historical window — 2025 and older are stable; 2026+ fetched live
-const DELAY_MS  = 420; // stay well under Jikan's 3 req/s limit
+const ANILIST_URL = 'https://graphql.anilist.co';
+const PER_PAGE    = 50;
+const MAX_PAGES   = 20;
+const DELAY_MS    = 2100;          // ~30 req/min (AniList's current limit)
+const REQ_TIMEOUT = 20000;
+const START       = 1963;
+const CUTOFF      = 2025;          // 2025 and older are stable; 2026+ fetched live
 
-const RATING_SHORT = {
-  'G - All Ages':                   'G',
-  'PG - Children':                  'PG',
-  'PG-13 - Teens 13 or older':      'PG-13',
-  'R - 17+ (violence & profanity)': 'R',
-  'R+ - Mild Nudity':               'R+',
-  'Rx - Hentai':                    'Rx',
-};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function normalizeRating(r) {
-  if (!r) return '';
-  return RATING_SHORT[r] || r.split(' ')[0];
+const MEDIA_FIELDS = `
+  idMal
+  title { romaji english }
+  coverImage { large }
+  format episodes averageScore popularity
+  season seasonYear startDate { year }
+  status isAdult
+  genres
+  tags { name rank isMediaSpoiler isGeneralSpoiler }
+  description(asHtml: false)
+`;
+const YEAR_QUERY = `query ($year: Int, $page: Int) {
+  Page(page: $page, perPage: ${PER_PAGE}) {
+    pageInfo { hasNextPage }
+    media(type: ANIME, seasonYear: $year, sort: POPULARITY_DESC) { ${MEDIA_FIELDS} }
+  }
+}`;
+
+const FORMAT_MAP = { TV: 'TV', TV_SHORT: 'TV', MOVIE: 'Movie', SPECIAL: 'Special', OVA: 'OVA', ONA: 'ONA', MUSIC: 'Music' };
+const STATUS_MAP = { FINISHED: 'Finished Airing', RELEASING: 'Currently Airing', NOT_YET_RELEASED: 'Not yet aired', CANCELLED: 'Finished Airing', HIATUS: 'Currently Airing' };
+
+function stripHtml(s) {
+  return (s || '')
+    .replace(/<br\s*\/?>/gi, ' ').replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>')
+    .replace(/\s+/g, ' ').trim();
 }
 
-function normalizeType(t) {
-  if (!t) return 'Unknown';
-  if (t === 'TV Special') return 'Special';
-  return t;
+function mapMedia(m) {
+  const genres = [...(m.genres || [])];
+  for (const t of (m.tags || [])) {
+    if (t.rank >= 70 && !t.isMediaSpoiler && !t.isGeneralSpoiler) genres.push(t.name);
+  }
+  return {
+    mal_id:        m.idMal,
+    title:         m.title?.romaji || m.title?.english || 'Unknown Title',
+    title_english: m.title?.english || '',
+    image_url:     m.coverImage?.large || '',
+    type:          FORMAT_MAP[m.format] || 'Unknown',
+    episodes:      m.episodes || null,
+    score:         m.averageScore != null ? Math.round(m.averageScore) / 10 : null,
+    members:       m.popularity || null,
+    popularity:    null,
+    season:        (m.season || '').toLowerCase(),
+    genres,
+    status:        STATUS_MAP[m.status] || '',
+    rating:        m.isAdult ? 'Rx' : '',
+    synopsis:      stripHtml(m.description).slice(0, 500),
+    year:          m.seasonYear || m.startDate?.year || null,
+  };
 }
 
-function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
-
-async function jikanGet(endpoint, retries = 6) {
+async function anilist(query, variables, retries = 6) {
   await sleep(DELAY_MS);
-  const url = `https://api.jikan.moe/v4${endpoint}`;
   for (let attempt = 0; attempt < retries; attempt++) {
     try {
-      const res = await fetch(url);
+      const res = await fetch(ANILIST_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+        body: JSON.stringify({ query, variables }),
+        signal: AbortSignal.timeout(REQ_TIMEOUT),
+      });
       if (res.status === 429) {
-        const wait = 3000 + attempt * 2000;
+        const wait = (parseInt(res.headers.get('retry-after'), 10) || 60) * 1000;
         process.stdout.write(`\n  429 — waiting ${wait / 1000}s...`);
         await sleep(wait);
         continue;
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      return res.json();
+      if (res.status >= 500) { await sleep(2000 + attempt * 2000); continue; }
+      const json = await res.json();
+      if (json.errors) throw new Error(json.errors.map(e => e.message).join('; '));
+      return json.data;
     } catch (err) {
-      if (attempt < retries - 1) { await sleep(1500 + attempt * 1000); continue; }
+      if (attempt < retries - 1) { await sleep(1500 + attempt * 1500); continue; }
       throw err;
     }
   }
-  throw new Error(`Failed after ${retries} retries: ${endpoint}`);
+  throw new Error('AniList: failed after retries');
 }
 
 async function fetchYear(year) {
-  const seen     = new Set();
-  const rawItems = [];
-
-  for (const season of SEASONS) {
-    let page = 1, hasNext = true;
-    while (hasNext) {
-      process.stdout.write(`\r  ${year}  ${season.padEnd(6)}  page ${String(page).padStart(2)}   `);
-      try {
-        const data = await jikanGet(`/seasons/${year}/${season}?page=${page}`);
-        if (!data?.data) break;
-        for (const item of data.data) {
-          if (seen.has(item.mal_id)) continue;
-          seen.add(item.mal_id);
-          rawItems.push({
-            mal_id:        item.mal_id,
-            title:         item.title || 'Unknown Title',
-            title_english: item.title_english || '',
-            image_url:     item.images?.jpg?.image_url || '',
-            type:          normalizeType(item.type),
-            episodes:      item.episodes  || null,
-            score:         item.score     || null,
-            members:       item.members    || null,
-            popularity:    item.popularity || null,
-            season,
-            genres: [
-              ...(item.genres          || []).map(g => g.name),
-              ...(item.themes          || []).map(g => g.name),
-              ...(item.demographics    || []).map(g => g.name),
-              ...(item.explicit_genres || []).map(g => g.name),
-            ],
-            status:   item.status || '',
-            rating:   normalizeRating(item.rating),
-            synopsis: (item.synopsis || '').slice(0, 500),
-            year,
-          });
-        }
-        hasNext = data.pagination?.has_next_page ?? false;
-        page++;
-      } catch (err) {
-        process.stdout.write(`\n  SKIP ${season} ${year}: ${err.message}\n`);
-        break;
-      }
+  const seen = new Set();
+  const items = [];
+  let page = 1, hasNext = true;
+  while (hasNext && page <= MAX_PAGES) {
+    process.stdout.write(`\r  ${year}  page ${String(page).padStart(2)}   `);
+    let data;
+    try {
+      data = await anilist(YEAR_QUERY, { year, page });
+    } catch (err) {
+      process.stdout.write(`\n  SKIP ${year} page ${page}: ${err.message}\n`);
+      break;
     }
+    for (const m of (data?.Page?.media || [])) {
+      if (!m.idMal || seen.has(m.idMal)) continue;
+      seen.add(m.idMal);
+      items.push(mapMedia(m));
+    }
+    hasNext = data?.Page?.pageInfo?.hasNextPage ?? false;
+    page++;
   }
-
-  return rawItems;
+  return items;
 }
 
 async function main() {
-  // Load saved progress (allows resuming interrupted builds)
   let yearsData = {};
   if (fs.existsSync(PROGRESS_FILE)) {
     yearsData = JSON.parse(fs.readFileSync(PROGRESS_FILE, 'utf8'));
-    const done = Object.keys(yearsData).length;
-    console.log(`Resuming — ${done} years already done.\n`);
+    console.log(`Resuming — ${Object.keys(yearsData).length} years already done.\n`);
   }
 
-  const totalYears = CUTOFF - START + 1;
-  let fetched = 0;
-
   for (let year = START; year <= CUTOFF; year++) {
-    if (yearsData[year] !== undefined) {
-      // Already in progress file
-      continue;
-    }
-
-    fetched++;
-    const remaining = totalYears - Object.keys(yearsData).length - 1;
-    console.log(`\n[${fetched}] Fetching ${year}  (${remaining} years left after this)`);
+    if (yearsData[year] !== undefined) continue;
+    console.log(`\n[${year}] Fetching…`);
     const items = await fetchYear(year);
     yearsData[year] = items;
     process.stdout.write(`\n  ✓ ${year} — ${items.length} anime\n`);
-
-    // Save progress after every year so the build can be resumed
-    fs.writeFileSync(PROGRESS_FILE, JSON.stringify(yearsData), 'utf8');
+    fs.writeFileSync(PROGRESS_FILE, JSON.stringify(yearsData), 'utf8');   // resume point
   }
 
-  // Write final vault.json
   const totalAnime = Object.values(yearsData).reduce((s, a) => s + a.length, 0);
-  const vault = {
-    generated: Date.now(),
-    cutoff:    CUTOFF,
-    count:     totalAnime,
-    years:     yearsData,
-  };
+  const vault = { generated: Date.now(), source: 'anilist', cutoff: CUTOFF, count: totalAnime, years: yearsData };
 
   console.log('\nWriting vault.json…');
   fs.writeFileSync(OUTPUT_FILE, JSON.stringify(vault), 'utf8');
-
   const sizeMB = (fs.statSync(OUTPUT_FILE).size / 1024 / 1024).toFixed(2);
-  console.log(`\n✓ Done!`);
-  console.log(`  vault.json — ${sizeMB} MB`);
-  console.log(`  Years: ${START}–${CUTOFF}`);
-  console.log(`  Anime: ${totalAnime.toLocaleString()}`);
+  console.log(`\n✓ Done — vault.json ${sizeMB} MB · years ${START}–${CUTOFF} · ${totalAnime.toLocaleString()} anime`);
 
-  // Clean up progress file
   if (fs.existsSync(PROGRESS_FILE)) fs.unlinkSync(PROGRESS_FILE);
 }
 
-main().catch(err => {
-  console.error('\nFatal:', err.message);
-  process.exit(1);
-});
+main().catch(err => { console.error('\nFATAL:', err.message); process.exit(1); });

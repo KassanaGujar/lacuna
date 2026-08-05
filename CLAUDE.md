@@ -40,7 +40,7 @@ server — needed if `vault.json` fetch is blocked by `file://` in some browsers
 
 1. **IndexedDB layer** — `openIDB` / `idbGet` / `idbSet`; caches fetched years
    with TTLs (`HIST_TTL` 1yr, `LIVE_TTL` 1day, `LIVE_AIRING_TTL` 12h).
-   `HIST_CUTOFF = 2024`: years ≤ cutoff are stable/historical; newer are live.
+   `HIST_CUTOFF = 2025`: years ≤ cutoff are stable/historical; newer are live.
 2. **Watchlist** — starred anime persisted in `localStorage` (`mgf_wl`).
 3. **Constants** — `ALL_SEASONS`, `ALL_TYPES`, `ALL_STATUSES`, `ALL_RATINGS`,
    `WATCH_STATUSES`, `SORT_OPTIONS`, `MAL_GENRES/THEMES/DEMOGRAPHICS`,
@@ -56,8 +56,11 @@ server — needed if `vault.json` fetch is blocked by `file://` in some browsers
      empty `<div>`; `updateFilterPillStates(panelId)` re-syncs it after changes.
 5. **Rendering** — hover cards, year grid, year detail, master list (paginated),
    my list, gaps ("missing sequels"), franchise map (`layoutGraph`).
-6. **API** — `jikanGet` (Jikan v4, with 429 backoff), `fetchYearAnime`,
-   `setYearCache` (also populates the O(1) `ANIME_INDEX` map via `findAnimeById`).
+6. **API — AniList GraphQL** (`graphql.anilist.co`, keyed by MAL id `idMal`; ~30/min).
+   `anilistGraphQL` / `anilistPaged` / `mapMedia`; `fetchYearAnime`, `fetchAiringIndex`
+   (Layer 2), `reconcileFinished` (Layer 3), `setYearCache` (populates the O(1)
+   `ANIME_INDEX` via `findAnimeById`). **Jikan was fully removed** — its chronic 504s
+   were the root cause of the empty-2025/2026 saga; see `log.md`.
 7. **Event wiring** — `initEventListeners`; filter panels use **event delegation**
    on the parent panel: clicks → `handleFilterPanelClick`, `change` →
    `handleFilterNumChange`, and a document-level `input` listener for `.filter-search`.
